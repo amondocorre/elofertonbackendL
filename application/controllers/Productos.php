@@ -43,6 +43,9 @@ class Productos extends MY_Controller {
 
     /**
      * Obtiene el listado de productos de la tabla productos con búsqueda y paginación.
+     * 
+     * 
+     * 
      */
     public function index() {
         $this->check_permission('Productos', 'ver');
