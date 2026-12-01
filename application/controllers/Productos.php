@@ -656,51 +656,48 @@ class Productos extends MY_Controller {
         }
         $lotes = $this->db->get()->result();
 
-        // Para cada lote, verificar si ya tiene un INGRESO registrado en la tabla kardex para este producto
+        // Para cada lote, reconciliar los movimientos registrados en kardex contra su stock físico actual
         $movimientos_iniciales_virtuales = [];
         foreach ($lotes as $lote) {
-            $this->db->select('id');
+            // Sumar todos los ingresos y egresos registrados en kardex para este lote
+            $this->db->select("
+                COALESCE(SUM(CASE WHEN UPPER(TRIM(tipo_movimiento)) IN ('INGRESO', 'ENTRADA') THEN cantidad ELSE 0 END), 0) AS total_ingresos,
+                COALESCE(SUM(CASE WHEN UPPER(TRIM(tipo_movimiento)) NOT IN ('INGRESO', 'ENTRADA') THEN cantidad ELSE 0 END), 0) AS total_egresos
+            ", FALSE);
             $this->db->from('kardex');
             $this->db->where('producto_id', $producto_id);
             $this->db->where('lote_id', $lote->lote_id);
-            $this->db->where_in('tipo_movimiento', ['INGRESO', 'ENTRADA']);
-            $tiene_ingreso_kardex = $this->db->get()->num_rows() > 0;
+            $kardexSummary = $this->db->get()->row();
 
-            if (!$tiene_ingreso_kardex) {
-                // Si no tiene ingreso en kardex, calcular cuál fue la cantidad inicial ingresada del lote:
-                // Si cantidad_inicial > 0, usar cantidad_inicial.
-                // Si cantidad_inicial == 0 (no se guardó), sumar ventas registradas del lote + stock actual restante
-                $cant_ini = floatval($lote->cantidad_inicial);
-                if ($cant_ini <= 0) {
-                    $this->db->select('COALESCE(SUM(cuantos), 0) as total_vendido');
-                    $this->db->from('detalleventas');
-                    $this->db->where('inventario_id', $lote->lote_id);
-                    $vRow = $this->db->get()->row();
-                    $total_vendido = floatval($vRow->total_vendido ?? 0);
-                    $cant_ini = floatval($lote->cantidad) + $total_vendido;
-                }
+            $totalIn = floatval($kardexSummary->total_ingresos ?? 0);
+            $totalOut = floatval($kardexSummary->total_egresos ?? 0);
 
-                if ($cant_ini > 0) {
-                    $fecha_lote = !empty($lote->fecha_ingreso) ? $lote->fecha_ingreso : '2026-01-01 00:00:00';
-                    $provNombre = 'Carga Inicial / Sistema';
-                    if (!empty($lote->proveedor)) {
-                        $pRow = $this->db->where('id', intval($lote->proveedor))->get('proveedores')->row();
-                        if ($pRow && !empty($pRow->nombre)) $provNombre = $pRow->nombre;
+            // Reconstruir el stock inicial faltante del lote considerando todos los movimientos
+            // (ventas, transferencias de salida/entrada, ajustes y devoluciones)
+            $initialQty = floatval($lote->cantidad) + $totalOut - $totalIn;
+
+            if ($initialQty > 0.0001) {
+                $fecha_lote = !empty($lote->fecha_ingreso) ? $lote->fecha_ingreso : '2026-01-01 00:00:00';
+                $provNombre = 'Carga Inicial / Sistema';
+                if (!empty($lote->proveedor)) {
+                    $pRow = $this->db->where('id', intval($lote->proveedor))->get('proveedores')->row();
+                    if ($pRow && !empty($pRow->nombre)) {
+                        $provNombre = $pRow->nombre;
                     }
-
-                    $movimientos_iniciales_virtuales[] = (object)[
-                        'kardex_id' => 'INI-' . $lote->lote_id,
-                        'fecha' => $fecha_lote,
-                        'almacen_id' => $lote->almacen_id,
-                        'sucursal' => $lote->sucursal ?: 'General',
-                        'tipo' => 'Stock Inicial / Ingreso Lote #' . $lote->lote_id,
-                        'referencia_id' => 'LOTE-' . $lote->lote_id,
-                        'tipo_movimiento' => 'INGRESO',
-                        'cantidad' => $cant_ini,
-                        'lote_id' => $lote->lote_id,
-                        'proveedor_nombre' => $provNombre
-                    ];
                 }
+
+                $movimientos_iniciales_virtuales[] = (object)[
+                    'kardex_id' => 'INI-' . $lote->lote_id,
+                    'fecha' => $fecha_lote,
+                    'almacen_id' => $lote->almacen_id,
+                    'sucursal' => $lote->sucursal ?: 'General',
+                    'tipo' => 'Stock Inicial / Ingreso Lote #' . $lote->lote_id,
+                    'referencia_id' => 'LOTE-' . $lote->lote_id,
+                    'tipo_movimiento' => 'INGRESO',
+                    'cantidad' => round($initialQty, 4),
+                    'lote_id' => $lote->lote_id,
+                    'proveedor_nombre' => $provNombre
+                ];
             }
         }
 
