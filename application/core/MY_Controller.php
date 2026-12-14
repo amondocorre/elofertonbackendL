@@ -34,6 +34,143 @@ class MY_Controller extends CI_Controller {
         $sistema = $this->db->get_where('sistemas', ['nombre_sistema' => $sistemaName])->row();
         $sistemaId = $sistema ? $sistema->id : 0;
 
+        // Asegurar que el módulo Giftcard exista en modulos_menu para SISVEN (para habilitarlo desde Roles)
+        if ($sistemaId > 0 && strtoupper($sistemaName) === 'SISVEN') {
+            $giftcardModule = $this->db->get_where('modulos_menu', [
+                'id_sistema' => $sistemaId,
+                'nombre_modulo' => 'Giftcard'
+            ])->row();
+
+            if (!$giftcardModule) {
+                $this->db->insert('modulos_menu', [
+                    'id_sistema' => $sistemaId,
+                    'nombre_modulo' => 'Giftcard',
+                    'url' => 'Giftcard',
+                    'icono' => '🎁',
+                    'id_padre' => null,
+                    'orden' => 95
+                ]);
+                $newModuleId = $this->db->insert_id();
+
+                // Habilitar todos los permisos por defecto al rol Administrador (id_rol = 1)
+                if ($newModuleId) {
+                    $adminPermExists = $this->db->get_where('permisos_roles', [
+                        'id_rol' => 1,
+                        'id_modulo' => $newModuleId
+                    ])->num_rows() > 0;
+
+                    if (!$adminPermExists) {
+                        $this->db->insert('permisos_roles', [
+                            'id_rol' => 1,
+                            'id_modulo' => $newModuleId,
+                            'ver' => 1,
+                            'crear' => 1,
+                            'editar' => 1,
+                            'eliminar' => 1
+                        ]);
+                    }
+                }
+            }
+
+            // Asegurar que el módulo Recarga Giftcard exista debajo de Ventas para habilitarlo desde Roles
+            $recargaModule = $this->db->get_where('modulos_menu', [
+                'id_sistema' => $sistemaId,
+                'nombre_modulo' => 'Recarga Giftcard'
+            ])->row();
+
+            if (!$recargaModule) {
+                $ventasMod = $this->db->get_where('modulos_menu', [
+                    'id_sistema' => $sistemaId,
+                    'nombre_modulo' => 'Ventas'
+                ])->row();
+                $ordenRecarga = $ventasMod ? (intval($ventasMod->orden) + 1) : 3;
+
+                $this->db->insert('modulos_menu', [
+                    'id_sistema' => $sistemaId,
+                    'nombre_modulo' => 'Recarga Giftcard',
+                    'url' => 'Recarga Giftcard',
+                    'icono' => '💳',
+                    'id_padre' => null,
+                    'orden' => $ordenRecarga
+                ]);
+                $newRecargaId = $this->db->insert_id();
+
+                if ($newRecargaId) {
+                    $adminRecargaExists = $this->db->get_where('permisos_roles', [
+                        'id_rol' => 1,
+                        'id_modulo' => $newRecargaId
+                    ])->num_rows() > 0;
+
+                    if (!$adminRecargaExists) {
+                        $this->db->insert('permisos_roles', [
+                            'id_rol' => 1,
+                            'id_modulo' => $newRecargaId,
+                            'ver' => 1,
+                            'crear' => 1,
+                            'editar' => 1,
+                            'eliminar' => 1
+                        ]);
+                    }
+                }
+            }
+
+            // Asegurar que el módulo Cobros de Crédito exista debajo de Ventas para habilitarlo desde Roles
+            $creditoModule = $this->db->get_where('modulos_menu', [
+                'id_sistema' => $sistemaId,
+                'nombre_modulo' => 'Cobros de Crédito'
+            ])->row();
+
+            if (!$creditoModule) {
+                // Si existía con el nombre anterior 'Ventas a Crédito', renombrarlo en vez de duplicar
+                $legacyMod = $this->db->get_where('modulos_menu', [
+                    'id_sistema' => $sistemaId,
+                    'nombre_modulo' => 'Ventas a Crédito'
+                ])->row();
+
+                if ($legacyMod) {
+                    $this->db->where('id', $legacyMod->id)->update('modulos_menu', [
+                        'nombre_modulo' => 'Cobros de Crédito',
+                        'url' => 'Cobros de Crédito',
+                        'icono' => ''
+                    ]);
+                } else {
+                    $ventasMod = $this->db->get_where('modulos_menu', [
+                        'id_sistema' => $sistemaId,
+                        'nombre_modulo' => 'Ventas'
+                    ])->row();
+                    $ordenCredito = $ventasMod ? (intval($ventasMod->orden) + 2) : 4;
+
+                    $this->db->insert('modulos_menu', [
+                        'id_sistema' => $sistemaId,
+                        'nombre_modulo' => 'Cobros de Crédito',
+                        'url' => 'Cobros de Crédito',
+                        'icono' => '',
+                        'id_padre' => null,
+                        'orden' => $ordenCredito
+                    ]);
+                    $newCreditoId = $this->db->insert_id();
+
+                    if ($newCreditoId) {
+                        $adminCreditoExists = $this->db->get_where('permisos_roles', [
+                            'id_rol' => 1,
+                            'id_modulo' => $newCreditoId
+                        ])->num_rows() > 0;
+
+                        if (!$adminCreditoExists) {
+                            $this->db->insert('permisos_roles', [
+                                'id_rol' => 1,
+                                'id_modulo' => $newCreditoId,
+                                'ver' => 1,
+                                'crear' => 1,
+                                'editar' => 1,
+                                'eliminar' => 1
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+
         // Comprobar si el usuario tiene excepciones registradas en permisos_usuarios
         $hasCustom = $this->db->get_where('permisos_usuarios', ['id_usuario' => $userId])->num_rows() > 0;
 

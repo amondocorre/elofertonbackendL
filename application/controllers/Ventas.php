@@ -409,6 +409,42 @@ class Ventas extends CI_Controller {
         }
         unset($item);
 
+        // Validar pago con Gift Card si corresponde antes de iniciar la transacción
+        $giftcardCode = isset($data['giftcard_codigo']) ? strtoupper(trim((string)$data['giftcard_codigo'])) : '';
+        $giftcardAmount = isset($data['giftcard_monto']) ? round(floatval($data['giftcard_monto']), 2) : 0.0;
+        $usesGiftcard = ($giftcardCode !== '' || $giftcardAmount > 0 || stripos((string)($data['formapago'] ?? ''), 'GIFTCARD') !== false);
+
+        if ($usesGiftcard) {
+            if ($giftcardCode === '' || $giftcardAmount <= 0) {
+                return $this->output
+                    ->set_status_header(400)
+                    ->set_content_type('application/json')
+                    ->set_output(json_encode(['error' => 'Debe proporcionar un código de Gift Card y un monto válido mayor a 0.']));
+            }
+
+            $gcPrecheck = $this->db->where('codigo', $giftcardCode)->get('gift_cards')->row();
+            if (!$gcPrecheck) {
+                return $this->output
+                    ->set_status_header(404)
+                    ->set_content_type('application/json')
+                    ->set_output(json_encode(['error' => 'La Gift Card "' . $giftcardCode . '" no existe.']));
+            }
+            if ($gcPrecheck->estado !== 'Activa') {
+                return $this->output
+                    ->set_status_header(400)
+                    ->set_content_type('application/json')
+                    ->set_output(json_encode(['error' => 'La Gift Card "' . $giftcardCode . '" está en estado "' . $gcPrecheck->estado . '" y no puede utilizarse.']));
+            }
+            if (round(floatval($gcPrecheck->saldo_actual), 2) < $giftcardAmount) {
+                return $this->output
+                    ->set_status_header(400)
+                    ->set_content_type('application/json')
+                    ->set_output(json_encode([
+                        'error' => 'Saldo insuficiente en la Gift Card ' . $giftcardCode . '. Disponible: Bs ' . number_format(floatval($gcPrecheck->saldo_actual), 2)
+                    ]));
+            }
+        }
+
         // Iniciar transacción
         $this->db->trans_start();
 
@@ -464,6 +500,45 @@ class Ventas extends CI_Controller {
         if (!empty($data['qr_alias'])) {
             $this->db->where('alias', $data['qr_alias'])->update('bisa_qr_transacciones', [
                 'id_venta' => $idventa
+            ]);
+        }
+
+        // Descontar saldo de Gift Card y registrar EGRESO en gift_card_movimientos dentro de la transacción
+        if ($usesGiftcard) {
+            $gcLocked = $this->db->query(
+                'SELECT * FROM gift_cards WHERE codigo = ? FOR UPDATE',
+                [$giftcardCode]
+            )->row();
+
+            if (!$gcLocked || $gcLocked->estado !== 'Activa' || round(floatval($gcLocked->saldo_actual), 2) < $giftcardAmount) {
+                $this->db->trans_rollback();
+                return $this->output
+                    ->set_status_header(400)
+                    ->set_content_type('application/json')
+                    ->set_output(json_encode(['error' => 'No se pudo descontar el saldo de la Gift Card (saldo insuficiente o tarjeta inactiva).']));
+            }
+
+            $prevBalance = round(floatval($gcLocked->saldo_actual), 2);
+            $newBalance = round($prevBalance - $giftcardAmount, 2);
+
+            $this->db->where('id', intval($gcLocked->id))->update('gift_cards', [
+                'saldo_actual' => $newBalance
+            ]);
+
+            $gcClientId = !empty($data['idcliente']) ? intval($data['idcliente']) : (!empty($gcLocked->cliente_id) ? intval($gcLocked->cliente_id) : null);
+
+            $this->db->insert('gift_card_movimientos', [
+                'gift_card_id' => intval($gcLocked->id),
+                'cliente_id' => $gcClientId,
+                'tipo_movimiento' => 'EGRESO',
+                'monto' => $giftcardAmount,
+                'saldo_anterior' => $prevBalance,
+                'saldo_posterior' => $newBalance,
+                'venta_id' => $nro_venta,
+                'nro_factura' => 'VTA-' . $nro_venta,
+                'usuario_id' => intval($data['idusr'] ?? 1),
+                'observaciones' => 'Pago de venta VTA-' . $nro_venta . ' (' . ($data['formapago'] ?? 'GIFTCARD') . ')',
+                'fecha_movimiento' => date('Y-m-d H:i:s')
             ]);
         }
 
@@ -551,7 +626,7 @@ class Ventas extends CI_Controller {
                     'preciofinal' => $item['precioventa'],
                     'cuantos' => $descuento,
                     'comision' => $comisionUnitariaReal * $descuento,
-                    'descripcion' => $item['descripcion'] ?? $lote->descripcion,
+                    'descripcion' => ($prodMaster && !empty($prodMaster->descripcion)) ? $prodMaster->descripcion : ($lote->descripcion ?: ($item['descripcion'] ?? '')),
                     'vendedor' => $data['vendedor'] ?? 1,
                     'pagocomision' => null,
                     'observaciones' => $obsPromoItem,
@@ -591,7 +666,7 @@ class Ventas extends CI_Controller {
                     'preciofinal' => $item['precioventa'],
                     'cuantos' => $cantPendiente,
                     'comision' => $comisionUnitariaReal * $cantPendiente,
-                    'descripcion' => $item['descripcion'] ?? $inv->descripcion,
+                    'descripcion' => ($prodMaster && !empty($prodMaster->descripcion)) ? $prodMaster->descripcion : ($inv->descripcion ?: ($item['descripcion'] ?? '')),
                     'vendedor' => $data['vendedor'] ?? 1,
                     'pagocomision' => null,
                     'observaciones' => !empty($obsPromoItem) ? "Venta sobregirada | " . $obsPromoItem : 'Venta sobregirada (stock negativo)',
@@ -1172,7 +1247,105 @@ class Ventas extends CI_Controller {
             }
         }
 
-        // 2. Marcar la venta como anulada
+        // 2. Revertir movimientos de Gift Card asociados a esta venta (si existen)
+        $giftcardRefunded = false;
+        if ($this->db->table_exists('gift_card_movimientos') && $this->db->table_exists('gift_cards')) {
+            $userIdHeader = $this->input->get_request_header('X-User-Id', true);
+            if (empty($userIdHeader)) {
+                $userIdHeader = $_SERVER['HTTP_X_USER_ID'] ?? ($_SERVER['HTTP_X_User_Id'] ?? '');
+            }
+            $anulUserId = intval($userIdHeader) > 0 ? intval($userIdHeader) : intval($venta->idusr ?? 1);
+
+            // Caso A: Venta pagada total o parcialmente con Gift Card (tenía EGRESO) -> Devolver saldo
+            $gcEgresos = $this->db
+                ->where('venta_id', $nro_venta)
+                ->where('tipo_movimiento', 'EGRESO')
+                ->get('gift_card_movimientos')
+                ->result();
+
+            foreach ($gcEgresos as $mov) {
+                $gcCard = $this->db->query(
+                    'SELECT * FROM gift_cards WHERE id = ? FOR UPDATE',
+                    [intval($mov->gift_card_id)]
+                )->row();
+
+                if ($gcCard) {
+                    $refundAmount = round(floatval($mov->monto), 2);
+                    $prevBalance = round(floatval($gcCard->saldo_actual), 2);
+                    $newBalance = round($prevBalance + $refundAmount, 2);
+
+                    $this->db->where('id', intval($gcCard->id))->update('gift_cards', [
+                        'saldo_actual' => $newBalance
+                    ]);
+
+                    $this->db->insert('gift_card_movimientos', [
+                        'gift_card_id' => intval($gcCard->id),
+                        'cliente_id' => !empty($mov->cliente_id) ? intval($mov->cliente_id) : (!empty($gcCard->cliente_id) ? intval($gcCard->cliente_id) : null),
+                        'tipo_movimiento' => 'INGRESO',
+                        'monto' => $refundAmount,
+                        'saldo_anterior' => $prevBalance,
+                        'saldo_posterior' => $newBalance,
+                        'venta_id' => $nro_venta,
+                        'nro_factura' => 'ANUL-VTA-' . $nro_venta,
+                        'usuario_id' => $anulUserId,
+                        'observaciones' => substr('Devolución por anulación de venta VTA-' . $nro_venta . ' - Motivo: ' . $motivo . ' [Por: ' . $usuario . ']', 0, 255),
+                        'fecha_movimiento' => date('Y-m-d H:i:s')
+                    ]);
+
+                    $giftcardRefunded = true;
+                }
+            }
+
+            // Caso B: Si se anula una venta de RECARGA de Gift Card (tenía INGRESO) -> Descontar saldo recargado
+            if (!empty($venta->comentario) && stripos($venta->comentario, '[RECARGA_GIFTCARD:') !== false) {
+                $gcIngresos = $this->db
+                    ->where('venta_id', $nro_venta)
+                    ->where('tipo_movimiento', 'INGRESO')
+                    ->get('gift_card_movimientos')
+                    ->result();
+
+                foreach ($gcIngresos as $mov) {
+                    $gcCard = $this->db->query(
+                        'SELECT * FROM gift_cards WHERE id = ? FOR UPDATE',
+                        [intval($mov->gift_card_id)]
+                    )->row();
+
+                    if ($gcCard) {
+                        $revertAmount = round(floatval($mov->monto), 2);
+                        $prevBalance = round(floatval($gcCard->saldo_actual), 2);
+                        if ($prevBalance < $revertAmount) {
+                            $this->db->trans_rollback();
+                            return $this->output
+                                ->set_status_header(400)
+                                ->set_content_type('application/json')
+                                ->set_output(json_encode([
+                                    'error' => 'No se puede anular esta recarga porque la Gift Card ' . $gcCard->codigo . ' ya consumió parte del saldo (Saldo actual: Bs ' . number_format($prevBalance, 2) . ').'
+                                ]));
+                        }
+                        $newBalance = round($prevBalance - $revertAmount, 2);
+                        $this->db->where('id', intval($gcCard->id))->update('gift_cards', [
+                            'saldo_actual' => $newBalance
+                        ]);
+
+                        $this->db->insert('gift_card_movimientos', [
+                            'gift_card_id' => intval($gcCard->id),
+                            'cliente_id' => !empty($mov->cliente_id) ? intval($mov->cliente_id) : null,
+                            'tipo_movimiento' => 'EGRESO',
+                            'monto' => $revertAmount,
+                            'saldo_anterior' => $prevBalance,
+                            'saldo_posterior' => $newBalance,
+                            'venta_id' => $nro_venta,
+                            'nro_factura' => 'ANUL-REC-' . $nro_venta,
+                            'usuario_id' => $anulUserId,
+                            'observaciones' => substr('Anulación de recarga REC-' . $nro_venta . ' - Motivo: ' . $motivo . ' [Por: ' . $usuario . ']', 0, 255),
+                            'fecha_movimiento' => date('Y-m-d H:i:s')
+                        ]);
+                    }
+                }
+            }
+        }
+
+        // 3. Marcar la venta como anulada
         $this->db->where('idventa', $idventa)->update('ventas', [
             'estado' => 'ANULADO',
             'motivo_anulacion' => $motivo,
@@ -1188,9 +1361,13 @@ class Ventas extends CI_Controller {
                 ->set_output(json_encode(['error' => 'Error al anular la venta en base de datos']));
         }
 
+        $msg = $giftcardRefunded
+            ? 'Venta anulada exitosamente, stock retornado y saldo devuelto a la Gift Card'
+            : 'Venta anulada exitosamente y stock retornado';
+
         return $this->output
             ->set_content_type('application/json')
-            ->set_output(json_encode(['message' => 'Venta anulada exitosamente y stock retornado']));
+            ->set_output(json_encode(['message' => $msg]));
     }
 
 
@@ -1308,29 +1485,66 @@ class Ventas extends CI_Controller {
 
         $detalles = $this->db->where('idproforma', $proforma->idproforma)->get('detalleproformas')->result();
 
-        // Enriquecer detalles con información del inventario (código, precio original, comisión del maestro y stock disponible)
+        // Enriquecer detalles con información del producto (evitando coerción implícita de MySQL de SKU numérico a inventarios.id)
+        $proformaDep = intval($proforma->idneg ?? 0);
         foreach ($detalles as &$det) {
-            $prod = $this->db->select('idprod, cantidad')->where('id', $det->idprod)->get('inventarios')->row();
-            
+            $rawIdProd = trim((string)($det->idprod ?? ''));
+            $prodData = null;
             $prodCode = null;
-            if ($prod) {
-                $prodCode = $prod->idprod;
-            } else {
-                $prod2 = $this->db->select('idprod')->where('id', $det->idprod)->get('productos')->row();
-                if ($prod2) {
-                    $prodCode = $prod2->idprod;
-                } else {
-                    $prodCode = $det->idprod;
+
+            // 1. Prioridad absoluta: buscar coincidencia exacta por código SKU (VARCHAR) en productos
+            if ($rawIdProd !== '') {
+                $prodData = $this->db->select('id, idprod, descripcion, precioventa, comision')
+                    ->where('idprod', $rawIdProd)
+                    ->get('productos')
+                    ->row();
+                if ($prodData) {
+                    $prodCode = $prodData->idprod;
                 }
             }
 
-            $det->codigo = $prodCode;
+            // 2. Solo si NO existe como SKU y es un entero puro sin ceros iniciales ni punto decimal (proformas antiguas)
+            if (!$prodCode && preg_match('/^[1-9]\d*$/', $rawIdProd)) {
+                $invById = $this->db->select('idprod, descripcion')->where('id', intval($rawIdProd))->get('inventarios')->row();
+                $prodById = $this->db->select('id, idprod, descripcion, precioventa, comision')->where('id', intval($rawIdProd))->get('productos')->row();
 
-            // Consultar producto en la tabla de productos para obtener datos maestros (precioventa, comision)
-            $prodData = $this->db->select('precioventa, comision')->where('idprod', $prodCode)->get('productos')->row();
+                $detDescNorm = strtoupper(trim((string)($det->descripcion ?? '')));
+
+                // Si existen ambos IDs (inventarios.id y productos.id), desempatar comparando la descripción guardada
+                if ($prodById && $invById && $prodById->idprod !== $invById->idprod) {
+                    if ($detDescNorm !== '' && stripos($prodById->descripcion, substr($detDescNorm, 0, 15)) !== false) {
+                        $prodData = $prodById;
+                        $prodCode = $prodById->idprod;
+                    } else {
+                        $prodCode = $invById->idprod;
+                    }
+                } elseif ($invById) {
+                    $prodCode = $invById->idprod;
+                } elseif ($prodById) {
+                    $prodData = $prodById;
+                    $prodCode = $prodById->idprod;
+                }
+            }
+
+            if (!$prodCode) {
+                $prodCode = $rawIdProd;
+            }
+
+            if (!$prodData && $prodCode !== '') {
+                $prodData = $this->db->select('id, idprod, descripcion, precioventa, comision')
+                    ->where('idprod', $prodCode)
+                    ->get('productos')
+                    ->row();
+            }
+
+            $det->codigo = $prodCode;
+            $det->idprod = $prodCode;
+            if ($prodData && !empty($prodData->descripcion)) {
+                $det->descripcion = $prodData->descripcion;
+            }
 
             $det->precioventaOriginal = $prodData ? floatval($prodData->precioventa) : floatval($det->precioventa);
-            
+
             // Si la comisión en la proforma es 0 o vacía, recuperar la comisión configurada en el producto maestro
             if (empty($det->comision) || floatval($det->comision) <= 0) {
                 $det->comision = $prodData ? floatval($prodData->comision ?? 0) : 0;
@@ -1338,7 +1552,14 @@ class Ventas extends CI_Controller {
                 $det->comision = floatval($det->comision);
             }
 
-            $det->stockMaximo = $prod ? floatval($prod->cantidad) : floatval($det->cuantos);
+            // Consultar stock real consolidado del producto en el depósito de la proforma
+            $this->db->select_sum('cantidad');
+            $this->db->where('idprod', $prodCode);
+            if ($proformaDep > 0) {
+                $this->db->where('deposito', $proformaDep);
+            }
+            $stockRow = $this->db->get('inventarios')->row();
+            $det->stockMaximo = ($stockRow && $stockRow->cantidad !== null) ? floatval($stockRow->cantidad) : floatval($det->cuantos);
         }
 
         return $this->output

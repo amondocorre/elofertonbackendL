@@ -828,9 +828,11 @@ class Tienda extends CI_Controller {
                 }
             }
 
+            // Guardar siempre el código SKU real (idprod) para evitar colisiones con inventarios.id
+            $skuToSave = !empty($item['idprod']) ? trim((string)$item['idprod']) : (string)($item['id'] ?? '');
             $det_data = [
                 'idproforma' => $idproforma,
-                'idprod' => $item['id'], // El sistema POS requiere el ID numérico autoincremental
+                'idprod' => $skuToSave,
                 'descripcion' => $item['descripcion'],
                 'cuantos' => $item['cantidad'],
                 'preciolocal' => $item['precio_base'] ?? $item['precioventa'],

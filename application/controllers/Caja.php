@@ -128,6 +128,10 @@ class Caja extends CI_Controller {
             $cashSales += $cashPaid;
         }
 
+        // Sumar cobros de ventas a crédito (pagos_ventas) realizados por este cajero en el turno actual
+        $creditCashPayments = $this->calculateCreditCashPayments($usuario_id, $caja->fecha_apertura, null);
+        $cashSales += $creditCashPayments;
+
         // Calcular salidas reales de efectivo por pagos a transportistas asociados a ventas de este usuario en el turno actual
         $transportPayments = $this->db->select_sum('vt.pago_transporte')
                                       ->from('ventatransporte vt')
@@ -157,6 +161,51 @@ class Caja extends CI_Controller {
             ],
             'movimientos' => $movimientos
         ]));
+    }
+
+    /**
+     * Calcula el efectivo real cobrado por abonos de ventas a crédito (pagos_ventas)
+     * en el rango de apertura/cierre de un cajero.
+     */
+    private function calculateCreditCashPayments($userId, $startDate, $endDate = null)
+    {
+        if (!$this->db->table_exists('pagos_ventas')) {
+            return 0.0;
+        }
+
+        $hasMixto = $this->db->field_exists('pagomixto', 'pagos_ventas');
+        $selectCols = $hasMixto ? 'monto, metodo_pago, pagomixto' : 'monto, metodo_pago';
+
+        $this->db->select($selectCols)
+            ->from('pagos_ventas')
+            ->where('usuario_id', intval($userId))
+            ->where('fecha_pago >=', $startDate);
+
+        if ($endDate !== null) {
+            $this->db->where('fecha_pago <=', $endDate);
+        }
+
+        $payments = $this->db->get()->result();
+        $totalCash = 0.0;
+
+        foreach ($payments as $p) {
+            $pagoMixto = $hasMixto ? ($p->pagomixto ?? '') : '';
+            $metodo = (string) ($p->metodo_pago ?? '');
+            $monto = floatval($p->monto ?? 0);
+
+            if (!empty($pagoMixto)) {
+                $mixJson = json_decode($pagoMixto, true);
+                if (is_array($mixJson)) {
+                    $totalCash += floatval($mixJson['efectivo'] ?? $mixJson['EFECTIVO'] ?? 0);
+                } elseif (preg_match('/EFECTIVO:\s*([\d,.]+)/i', $pagoMixto, $m)) {
+                    $totalCash += floatval(str_replace(',', '', $m[1]));
+                }
+            } elseif (stripos($metodo, 'efectivo') !== false) {
+                $totalCash += $monto;
+            }
+        }
+
+        return $totalCash;
     }
 
     /**
@@ -416,6 +465,10 @@ class Caja extends CI_Controller {
 
                 $cashSales += $cashPaid;
             }
+
+            // Sumar cobros de ventas a crédito (pagos_ventas) realizados por el cajero en el rango de esta caja
+            $creditCashPayments = $this->calculateCreditCashPayments($c->usuario_id, $c->fecha_apertura, $fecha_fin);
+            $cashSales += $creditCashPayments;
 
             // Pagos a transportistas
             $transportPayments = $this->db->select_sum('vt.pago_transporte')

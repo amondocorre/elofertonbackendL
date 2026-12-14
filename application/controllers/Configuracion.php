@@ -30,6 +30,9 @@ class Configuracion extends CI_Controller {
         if (!$this->db->field_exists('pos_metodo_deposito', 'configapp')) {
             $this->db->query("ALTER TABLE configapp ADD COLUMN pos_metodo_deposito INT DEFAULT 1");
         }
+        if (!$this->db->field_exists('pos_metodo_giftcard', 'configapp')) {
+            $this->db->query("ALTER TABLE configapp ADD COLUMN pos_metodo_giftcard INT DEFAULT 1");
+        }
         if (!$this->db->field_exists('dias_proforma', 'configapp')) {
             $this->db->query("ALTER TABLE configapp ADD COLUMN dias_proforma INT DEFAULT 1");
         }
@@ -91,7 +94,7 @@ class Configuracion extends CI_Controller {
         ];
 
         // POS payment data
-        $pos_fields = ['pos_metodo_efectivo', 'pos_metodo_tarjeta', 'pos_metodo_transferencia', 'pos_metodo_qrbisa', 'pos_metodo_qrbcp', 'pos_metodo_qrmercantil', 'pos_metodo_cheque', 'pos_metodo_deposito', 'pos_metodo_mixto'];
+        $pos_fields = ['pos_metodo_efectivo', 'pos_metodo_tarjeta', 'pos_metodo_transferencia', 'pos_metodo_qrbisa', 'pos_metodo_qrbcp', 'pos_metodo_qrmercantil', 'pos_metodo_cheque', 'pos_metodo_deposito', 'pos_metodo_giftcard', 'pos_metodo_mixto'];
         foreach ($pos_fields as $field) {
             if (isset($input_data[$field])) {
                 $data[$field] = (int)$input_data[$field];
