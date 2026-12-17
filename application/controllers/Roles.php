@@ -80,6 +80,32 @@ class Roles extends MY_Controller {
             }
             if (!empty($batch_perms)) {
                 $this->db->insert_batch('permisos_roles', $batch_perms);
+
+                // Sincronizar permisos_usuarios de los usuarios con este rol para que los cambios en Roles apliquen de inmediato
+                $roleUsers = $this->db
+                    ->select('id')
+                    ->from('vendedores')
+                    ->where('id_rol', intval($rol_id))
+                    ->get()
+                    ->result_array();
+
+                if (!empty($roleUsers)) {
+                    $userIds = array_map(function ($u) {
+                        return intval($u['id']);
+                    }, $roleUsers);
+
+                    foreach ($batch_perms as $perm) {
+                        $this->db
+                            ->where_in('id_usuario', $userIds)
+                            ->where('id_modulo', intval($perm['id_modulo']))
+                            ->update('permisos_usuarios', [
+                                'ver' => intval($perm['ver']),
+                                'crear' => intval($perm['crear']),
+                                'editar' => intval($perm['editar']),
+                                'eliminar' => intval($perm['eliminar'])
+                            ]);
+                    }
+                }
             }
         }
 

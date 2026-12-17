@@ -517,13 +517,32 @@ class Giftcard_model extends CI_Model
             : null;
         $amountPaid = isset($payload['pago']) ? round(floatval($payload['pago']), 2) : $amount;
         $userId = intval($payload['usuario_id'] ?? 1);
+        $requestedSellerId = isset($payload['vendedor_id']) ? intval($payload['vendedor_id']) : 0;
+        $sellerId = $requestedSellerId > 0 ? $requestedSellerId : $userId;
         $branchId = !empty($payload['idneg']) ? intval($payload['idneg']) : 1;
+
+        // Validar que el vendedor seleccionado exista y esté activo
+        if ($requestedSellerId > 0) {
+            $activeSeller = $this->db
+                ->select('id, nombre')
+                ->from('vendedores')
+                ->where('id', $requestedSellerId)
+                ->where('LOWER(TRIM(estado))', 'activo')
+                ->limit(1)
+                ->get()
+                ->row_array();
+
+            if (!$activeSeller) {
+                throw new InvalidArgumentException('El vendedor seleccionado no es válido o se encuentra inactivo.');
+            }
+        }
 
         $clientId = !empty($payload['idcliente']) ? intval($payload['idcliente']) : 0;
         $clientName = trim((string) ($payload['cliente'] ?? ''));
         $clientNit = trim((string) ($payload['nit'] ?? ''));
         $clientPhone = trim((string) ($payload['telefono'] ?? ''));
         $notes = trim((string) ($payload['comentario'] ?? ''));
+        $qrAlias = isset($payload['qr_alias']) ? trim((string) $payload['qr_alias']) : '';
 
         if ($amount <= 0) {
             throw new InvalidArgumentException('El monto de recarga debe ser mayor a 0.');
@@ -602,7 +621,7 @@ class Giftcard_model extends CI_Model
             'nit' => substr($clientNit, 0, 50),
             'formapago' => $paymentMethod,
             'fecha' => $now,
-            'vendedor' => $userId,
+            'vendedor' => $sellerId,
             'idusr' => $userId,
             'con_factura' => 0,
             'porcentaje_aplicado' => 0,
@@ -613,6 +632,13 @@ class Giftcard_model extends CI_Model
             'comentario' => substr($saleComment, 0, 255),
         ]);
         $saleRowId = intval($this->db->insert_id());
+
+        // Vincular transacción bancaria QR BISA con la venta de recarga si corresponde
+        if ($qrAlias !== '' && $this->db->table_exists('bisa_qr_transacciones')) {
+            $this->db->where('alias', $qrAlias)->update('bisa_qr_transacciones', [
+                'id_venta' => $idventa,
+            ]);
+        }
 
         // 2. Registrar línea descriptiva en detalleventas sin descontar inventario físico
         $this->db->insert('detalleventas', [
@@ -625,7 +651,7 @@ class Giftcard_model extends CI_Model
             'cuantos' => 1,
             'comision' => 0,
             'descripcion' => 'RECARGA GIFTCARD ' . $cardCode,
-            'vendedor' => $userId,
+            'vendedor' => $sellerId,
             'pagocomision' => null,
             'observaciones' => $notes,
             'cierre' => null,
@@ -667,8 +693,11 @@ class Giftcard_model extends CI_Model
 
         $this->db->trans_commit();
 
-        // Obtener nombres de cajero y sucursal para el recibo PDF
+        // Obtener nombres de cajero, vendedor y sucursal para el recibo PDF
         $cashierRow = $this->db->select('nombre')->where('id', $userId)->get('vendedores')->row_array();
+        $sellerRow = $sellerId === $userId
+            ? $cashierRow
+            : $this->db->select('nombre')->where('id', $sellerId)->get('vendedores')->row_array();
         $branchRow = $this->db->select('nombre, direccion, telefonos')->where('id', $branchId)->get('depositos')->row_array();
 
         return [
@@ -690,6 +719,8 @@ class Giftcard_model extends CI_Model
                 'nit' => $clientNit,
                 'telefono' => $clientPhone,
             ],
+            'vendedor_id' => $sellerId,
+            'vendedor_nombre' => $sellerRow['nombre'] ?? ('Vendedor #' . $sellerId),
             'cajero_nombre' => $cashierRow['nombre'] ?? ('Usuario #' . $userId),
             'sucursal_nombre' => $branchRow['nombre'] ?? 'Sucursal Principal',
             'sucursal_direccion' => $branchRow['direccion'] ?? '',
@@ -723,12 +754,15 @@ class Giftcard_model extends CI_Model
                 vt.formapago,
                 vt.pagomixto,
                 vt.pago,
-                vt.saldo AS cambio
+                vt.saldo AS cambio,
+                vt.vendedor AS vendedor_id,
+                COALESCE(ven.nombre, CONCAT("Vendedor #", vt.vendedor)) AS vendedor_nombre
             ', false)
             ->from('gift_card_movimientos m')
             ->join('gift_cards gc', 'm.gift_card_id = gc.id', 'inner')
             ->join('clientes c', 'm.cliente_id = c.id', 'left')
             ->join('ventas vt', 'm.venta_id = vt.id', 'left')
+            ->join('vendedores ven', 'vt.vendedor = ven.id', 'left')
             ->where('m.tipo_movimiento', 'INGRESO')
             ->where('m.usuario_id', $userId)
             ->where('DATE(m.fecha_movimiento)', date('Y-m-d'))

@@ -210,6 +210,76 @@ class Conciliacion extends MY_Controller
     }
 
     /**
+     * Sirve de forma segura un archivo de factura subido en uploads/facturas/
+     * mediante ruta PHP para garantizar compatibilidad en local y en producción.
+     * GET /conciliacion/ver_factura?file=nombre_archivo.pdf
+     */
+    public function ver_factura($filename = null)
+    {
+        $requested = $this->input->get('file', true);
+        if (empty($requested) && !empty($filename)) {
+            $requested = $filename;
+        }
+
+        $cleanName = basename(rawurldecode(trim((string) $requested)));
+        if ($cleanName === '' || $cleanName === '.' || $cleanName === '..') {
+            return $this->output
+                ->set_status_header(400)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'Nombre de archivo inválido.']));
+        }
+
+        $candidatePaths = [
+            FCPATH . 'uploads/facturas/' . $cleanName,
+            realpath(APPPATH . '../uploads/facturas') . DIRECTORY_SEPARATOR . $cleanName,
+        ];
+
+        $filePath = null;
+        foreach ($candidatePaths as $path) {
+            if ($path && is_file($path) && is_readable($path)) {
+                $filePath = $path;
+                break;
+            }
+        }
+
+        if (!$filePath) {
+            return $this->output
+                ->set_status_header(404)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'Archivo de factura no encontrado en el servidor.']));
+        }
+
+        $ext = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
+        $mimeMap = [
+            'pdf' => 'application/pdf',
+            'jpg' => 'image/jpeg',
+            'jpeg' => 'image/jpeg',
+            'png' => 'image/png',
+            'gif' => 'image/gif',
+            'webp' => 'image/webp',
+            'txt' => 'text/plain; charset=utf-8',
+            'csv' => 'text/csv; charset=utf-8',
+            'doc' => 'application/msword',
+            'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'xls' => 'application/vnd.ms-excel',
+            'xlsx' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        ];
+        $mimeType = $mimeMap[$ext] ?? (function_exists('mime_content_type') ? mime_content_type($filePath) : 'application/octet-stream');
+
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+
+        header('Access-Control-Allow-Origin: *');
+        header('Content-Type: ' . $mimeType);
+        header('Content-Disposition: inline; filename="' . str_replace('"', '', $cleanName) . '"');
+        header('Content-Length: ' . filesize($filePath));
+        header('Cache-Control: private, max-age=3600');
+        readfile($filePath);
+        exit();
+    }
+
+    /**
      * Paso C: Validación de Factura (Conciliación / 3-Way Matching).
      */
     public function facturar_pedido()
@@ -274,6 +344,13 @@ class Conciliacion extends MY_Controller
             }
         }
 
+        $userId = $this->input->get_request_header('X-User-Id', true);
+        if (empty($userId)) {
+            $userId = $_SERVER['HTTP_X_USER_ID'] ?? ($_SERVER['HTTP_X_User_Id'] ?? 0);
+        }
+        $data['usuario_id'] = intval($userId);
+        $data['observaciones_precios'] = isset($data['observaciones_precios']) ? trim((string) $data['observaciones_precios']) : '';
+
         $fechaVencimiento = $data['fecha_vencimiento'] ?? null;
         $facturaId = $this->Conciliacion_model->facturar_pedido($data, $data['items'], $fechaVencimiento);
 
@@ -295,6 +372,53 @@ class Conciliacion extends MY_Controller
                 'factura_id' => $facturaId,
                 'resultado_conciliacion' => $pedidoActualizado['detalles']
             ]));
+    }
+
+    /**
+     * Anula una conciliación/pedido en cualquier paso (Pendiente, Recepcionado o Facturado/Liquidado),
+     * exigiendo un motivo obligatorio y revirtiendo stock ingresado si ningún producto fue vendido.
+     * POST /conciliacion/anular_pedido
+     */
+    public function anular_pedido()
+    {
+        $this->check_permission('Conciliación', 'eliminar');
+        $data = json_decode(file_get_contents('php://input'), true);
+
+        $pedidoId = isset($data['pedido_id']) ? intval($data['pedido_id']) : 0;
+        $motivo = isset($data['motivo']) ? trim((string) $data['motivo']) : '';
+
+        if ($pedidoId <= 0) {
+            return $this->output
+                ->set_status_header(400)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'ID de conciliación/pedido inválido.']));
+        }
+
+        if (mb_strlen($motivo, 'UTF-8') < 5) {
+            return $this->output
+                ->set_status_header(400)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'Debe ingresar un motivo claro de anulación (mínimo 5 caracteres).']));
+        }
+
+        $userId = $this->input->get_request_header('X-User-Id', true);
+        if (empty($userId)) {
+            $userId = $_SERVER['HTTP_X_USER_ID'] ?? ($_SERVER['HTTP_X_User_Id'] ?? 0);
+        }
+
+        $result = $this->Conciliacion_model->anular_pedido($pedidoId, $motivo, intval($userId));
+
+        if (!$result['ok']) {
+            return $this->output
+                ->set_status_header($result['status'])
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => $result['error']]));
+        }
+
+        return $this->output
+            ->set_status_header(200)
+            ->set_content_type('application/json')
+            ->set_output(json_encode(['message' => $result['message']]));
     }
 
     /**

@@ -7,6 +7,109 @@ class CuentasPorPagar extends MY_Controller {
     {
         parent::__construct();
         $this->load->database();
+        $this->ensure_reversal_columns();
+    }
+
+    /**
+     * Asegura que la tabla cuentas_por_pagar_pagos tenga columnas de auditoría para reversiones.
+     */
+    private function ensure_reversal_columns()
+    {
+        static $checked = false;
+        if ($checked) {
+            return;
+        }
+        $checked = true;
+
+        $prevDebug = $this->db->db_debug;
+        $this->db->db_debug = false;
+
+        $cols = [];
+        $q = $this->db->query('SHOW COLUMNS FROM cuentas_por_pagar_pagos');
+        if ($q) {
+            foreach ($q->result_array() as $col) {
+                $cols[strtolower($col['Field'])] = true;
+            }
+        }
+
+        if (!isset($cols['estado'])) {
+            $this->db->query("ALTER TABLE cuentas_por_pagar_pagos ADD COLUMN estado VARCHAR(20) NOT NULL DEFAULT 'Activo'");
+        }
+        if (!isset($cols['motivo_reversion'])) {
+            $this->db->query('ALTER TABLE cuentas_por_pagar_pagos ADD COLUMN motivo_reversion TEXT NULL');
+        }
+        if (!isset($cols['usuario_reversion_id'])) {
+            $this->db->query('ALTER TABLE cuentas_por_pagar_pagos ADD COLUMN usuario_reversion_id INT NULL');
+        }
+        if (!isset($cols['fecha_reversion'])) {
+            $this->db->query('ALTER TABLE cuentas_por_pagar_pagos ADD COLUMN fecha_reversion DATETIME NULL');
+        }
+
+        $this->db->db_debug = $prevDebug;
+    }
+
+    /**
+     * Sirve de forma segura un archivo de respaldo/comprobante de pago subido en uploads/comprobantes_pagos/
+     * mediante ruta PHP para garantizar compatibilidad en local y en producción.
+     * GET /CuentasPorPagar/ver_comprobante?file=nombre_archivo.pdf
+     */
+    public function ver_comprobante($filename = null)
+    {
+        $requested = $this->input->get('file', true);
+        if (empty($requested) && !empty($filename)) {
+            $requested = $filename;
+        }
+
+        $cleanName = basename(rawurldecode(trim((string) $requested)));
+        if ($cleanName === '' || $cleanName === '.' || $cleanName === '..') {
+            return $this->output
+                ->set_status_header(400)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'Nombre de archivo inválido.']));
+        }
+
+        $candidatePaths = [
+            FCPATH . 'uploads/comprobantes_pagos/' . $cleanName,
+            realpath(APPPATH . '../uploads/comprobantes_pagos') . DIRECTORY_SEPARATOR . $cleanName,
+        ];
+
+        $filePath = null;
+        foreach ($candidatePaths as $path) {
+            if ($path && is_file($path) && is_readable($path)) {
+                $filePath = $path;
+                break;
+            }
+        }
+
+        if (!$filePath) {
+            return $this->output
+                ->set_status_header(404)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'Comprobante de pago no encontrado en el servidor.']));
+        }
+
+        $ext = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
+        $mimeMap = [
+            'pdf' => 'application/pdf',
+            'jpg' => 'image/jpeg',
+            'jpeg' => 'image/jpeg',
+            'png' => 'image/png',
+            'gif' => 'image/gif',
+            'webp' => 'image/webp',
+        ];
+        $mimeType = $mimeMap[$ext] ?? (function_exists('mime_content_type') ? mime_content_type($filePath) : 'application/octet-stream');
+
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+
+        header('Access-Control-Allow-Origin: *');
+        header('Content-Type: ' . $mimeType);
+        header('Content-Disposition: inline; filename="' . str_replace('"', '', $cleanName) . '"');
+        header('Content-Length: ' . filesize($filePath));
+        header('Cache-Control: private, max-age=3600');
+        readfile($filePath);
+        exit();
     }
 
     public function listar()
@@ -168,17 +271,136 @@ class CuentasPorPagar extends MY_Controller {
                 ->set_output(json_encode(['error' => 'El parámetro cuenta_id es obligatorio.']));
         }
 
-        $this->db->select('hp.*, u.nombre as usuario_nombre');
+        $this->db->select('hp.*, u.nombre as usuario_nombre, ur.nombre as usuario_reversion_nombre');
         $this->db->from('cuentas_por_pagar_pagos hp');
         $this->db->join('vendedores u', 'hp.usuario_id = u.id', 'left');
+        $this->db->join('vendedores ur', 'hp.usuario_reversion_id = ur.id', 'left');
         $this->db->where('hp.cuenta_id', $cuentaId);
         $this->db->order_by('hp.fecha_pago', 'DESC');
+        $this->db->order_by('hp.id', 'DESC');
         $query = $this->db->get();
 
         return $this->output
             ->set_status_header(200)
             ->set_content_type('application/json')
             ->set_output(json_encode($query->result_array()));
+    }
+
+    /**
+     * Revierte un pago/abono registrado por error en Cuentas por Pagar.
+     * Marca el pago como 'Revertido' (auditoría), devuelve el monto al saldo pendiente,
+     * reactiva la cuenta por pagar a 'Activo' y vuelve la factura asociada a 'Pendiente'.
+     * POST /CuentasPorPagar/revertir_pago
+     */
+    public function revertir_pago()
+    {
+        $this->check_permission('Cuentas por Pagar', 'eliminar');
+        $data = json_decode(file_get_contents('php://input'), true);
+
+        $pagoId = isset($data['pago_id']) ? intval($data['pago_id']) : intval($this->input->post('pago_id'));
+        $motivo = isset($data['motivo']) ? trim((string) $data['motivo']) : trim((string) $this->input->post('motivo'));
+
+        if ($pagoId <= 0) {
+            return $this->output
+                ->set_status_header(400)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'ID de pago inválido.']));
+        }
+
+        if (mb_strlen($motivo, 'UTF-8') < 5) {
+            return $this->output
+                ->set_status_header(400)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'Debe ingresar el motivo de la reversión (mínimo 5 caracteres).']));
+        }
+
+        $userId = $this->input->get_request_header('X-User-Id', true);
+        if (empty($userId)) {
+            $userId = $_SERVER['HTTP_X_USER_ID'] ?? ($_SERVER['HTTP_X_User_Id'] ?? 1);
+        }
+        $userId = intval($userId);
+
+        $pago = $this->db->get_where('cuentas_por_pagar_pagos', ['id' => $pagoId])->row_array();
+        if (!$pago) {
+            return $this->output
+                ->set_status_header(404)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'El pago especificado no existe.']));
+        }
+
+        if (strcasecmp((string) ($pago['estado'] ?? 'Activo'), 'Revertido') === 0) {
+            return $this->output
+                ->set_status_header(400)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'Este pago ya fue revertido anteriormente.']));
+        }
+
+        $cuentaId = intval($pago['cuenta_id']);
+        $cuenta = $this->db->get_where('cuentas_por_pagar', ['id' => $cuentaId])->row_array();
+        if (!$cuenta) {
+            return $this->output
+                ->set_status_header(404)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'La cuenta por pagar asociada no existe.']));
+        }
+
+        $factura = $this->db->get_where('compras_facturas', ['id' => intval($cuenta['factura_id'])])->row_array();
+        if ($factura && strcasecmp((string) ($factura['estado_pago'] ?? ''), 'Anulado') === 0) {
+            return $this->output
+                ->set_status_header(400)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'No se puede revertir un pago de una factura que está anulada.']));
+        }
+
+        $montoRevertir = round(floatval($pago['monto_pagado']), 2);
+        $saldoActual = round(floatval($cuenta['saldo_pendiente']), 2);
+        $montoFactura = $factura ? round(floatval($factura['monto_total']), 2) : ($saldoActual + $montoRevertir);
+        $nuevoSaldo = round(min($montoFactura, $saldoActual + $montoRevertir), 2);
+        $now = date('Y-m-d H:i:s');
+
+        $this->db->trans_begin();
+
+        // 1. Marcar el abono como Revertido conservando trazabilidad completa
+        $this->db->where('id', $pagoId)->update('cuentas_por_pagar_pagos', [
+            'estado' => 'Revertido',
+            'motivo_reversion' => $motivo,
+            'usuario_reversion_id' => $userId > 0 ? $userId : null,
+            'fecha_reversion' => $now
+        ]);
+
+        // 2. Restaurar saldo pendiente y reactivar la cuenta por pagar
+        $nuevoEstadoCuenta = $nuevoSaldo > 0.009 ? 'Activo' : 'Pagado';
+        $this->db->where('id', $cuentaId)->update('cuentas_por_pagar', [
+            'saldo_pendiente' => $nuevoSaldo,
+            'estado' => $nuevoEstadoCuenta,
+            'fecha_actualizacion' => $now
+        ]);
+
+        // 3. Si la factura había quedado como Pagado, volverla a Pendiente
+        if ($factura && $nuevoSaldo > 0.009 && strcasecmp((string) ($factura['estado_pago'] ?? ''), 'Pagado') === 0) {
+            $this->db->where('id', intval($factura['id']))->update('compras_facturas', [
+                'estado_pago' => 'Pendiente'
+            ]);
+        }
+
+        if ($this->db->trans_status() === false) {
+            $this->db->trans_rollback();
+            return $this->output
+                ->set_status_header(500)
+                ->set_content_type('application/json')
+                ->set_output(json_encode(['error' => 'Error interno al revertir el pago en la base de datos.']));
+        }
+
+        $this->db->trans_commit();
+
+        return $this->output
+            ->set_status_header(200)
+            ->set_content_type('application/json')
+            ->set_output(json_encode([
+                'message' => 'Pago revertido con éxito. El saldo pendiente fue restaurado a Bs ' . number_format($nuevoSaldo, 2) . '.',
+                'saldo_pendiente' => $nuevoSaldo,
+                'estado' => $nuevoEstadoCuenta
+            ]));
     }
 
     public function pago_general()
@@ -206,13 +428,15 @@ class CuentasPorPagar extends MY_Controller {
                 ->set_output(json_encode(['error' => 'El monto debe ser mayor a 0.']));
         }
 
-        $this->db->select('cpp.*');
+        $this->db->select('cpp.*, cf.nro_comprobante, cf.fecha_factura');
         $this->db->from('cuentas_por_pagar cpp');
         $this->db->join('compras_facturas cf', 'cpp.factura_id = cf.id', 'left');
         $this->db->join('pedidos p', 'cf.pedido_id = p.id', 'left');
         $this->db->where('p.proveedor_id', $proveedorId);
         $this->db->where('cpp.saldo_pendiente >', 0);
-        $this->db->order_by('cf.fecha_factura', 'ASC'); 
+        $this->db->where('cpp.estado', 'Activo');
+        $this->db->order_by('cf.fecha_factura', 'ASC');
+        $this->db->order_by('cpp.id', 'ASC');
         $cuentasPendientes = $this->db->get()->result_array();
 
         if (empty($cuentasPendientes)) {
@@ -255,8 +479,8 @@ class CuentasPorPagar extends MY_Controller {
             ];
             $this->db->insert('cuentas_por_pagar_pagos', $historialData);
             
-            $nuevoSaldo = $saldo - $montoAAbonar;
-            $estado = ($nuevoSaldo <= 0) ? 'Pagado' : 'Activo';
+            $nuevoSaldo = round(max(0.0, $saldo - $montoAAbonar), 2);
+            $estado = ($nuevoSaldo <= 0.009) ? 'Pagado' : 'Activo';
 
             $this->db->where('id', $cuenta['id']);
             $this->db->update('cuentas_por_pagar', [
@@ -265,12 +489,20 @@ class CuentasPorPagar extends MY_Controller {
                 'fecha_actualizacion' => date('Y-m-d H:i:s')
             ]);
 
+            if ($nuevoSaldo <= 0.009 && !empty($cuenta['factura_id'])) {
+                $this->db->where('id', intval($cuenta['factura_id']))->update('compras_facturas', [
+                    'estado_pago' => 'Pagado'
+                ]);
+            }
+
             $pagosRealizados[] = [
                 'cuenta_id' => $cuenta['id'],
-                'monto_abonado' => $montoAAbonar
+                'nro_comprobante' => $cuenta['nro_comprobante'] ?? ('CP #' . $cuenta['id']),
+                'monto_abonado' => round($montoAAbonar, 2),
+                'nuevo_saldo' => $nuevoSaldo
             ];
 
-            $montoRestante -= $montoAAbonar;
+            $montoRestante = round($montoRestante - $montoAAbonar, 2);
         }
 
         $this->db->trans_complete();

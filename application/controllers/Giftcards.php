@@ -385,6 +385,28 @@ class Giftcards extends MY_Controller
     }
 
     /**
+     * Lista los vendedores activos para asignar quién realizó la venta/recarga de la Gift Card.
+     * GET /giftcards/vendedores_activos
+     */
+    public function vendedores_activos()
+    {
+        $this->checkAnyPermission(['Recarga Giftcard', 'Giftcard'], 'ver');
+
+        $sellers = $this->db
+            ->select('id, nombre, email, rol')
+            ->from('vendedores')
+            ->where('LOWER(TRIM(estado))', 'activo')
+            ->order_by('nombre', 'ASC')
+            ->get()
+            ->result_array();
+
+        return $this->output
+            ->set_status_header(200)
+            ->set_content_type('application/json')
+            ->set_output(json_encode($sellers));
+    }
+
+    /**
      * Busca clientes activos para asociarlos a una Gift Card o movimiento.
      * GET /giftcards/buscar_clientes?q=
      */

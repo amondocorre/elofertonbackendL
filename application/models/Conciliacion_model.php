@@ -11,6 +11,59 @@ class Conciliacion_model extends CI_Model
     {
         parent::__construct();
         $this->load->database();
+        $this->ensure_annulment_schema();
+    }
+
+    /**
+     * Asegura que las tablas pedidos y compras_facturas soporten el estado 'Anulado'
+     * y las columnas de auditoría de anulación de forma idempotente.
+     */
+    private function ensure_annulment_schema()
+    {
+        static $checked = false;
+        if ($checked) {
+            return;
+        }
+        $checked = true;
+
+        $prevDebug = $this->db->db_debug;
+        $this->db->db_debug = false;
+
+        $cols = [];
+        $estadoType = '';
+        $q = $this->db->query('SHOW COLUMNS FROM pedidos');
+        if ($q) {
+            foreach ($q->result_array() as $col) {
+                $field = strtolower($col['Field']);
+                $cols[$field] = true;
+                if ($field === 'estado') {
+                    $estadoType = strtolower((string) $col['Type']);
+                }
+            }
+        }
+
+        if ($estadoType !== '' && strpos($estadoType, "'anulado'") === false) {
+            $this->db->query("ALTER TABLE pedidos MODIFY COLUMN estado ENUM('Pendiente','Recepcionado','Facturado/Liquidado','Anulado') DEFAULT 'Pendiente'");
+        }
+        if (!isset($cols['motivo_anulacion'])) {
+            $this->db->query('ALTER TABLE pedidos ADD COLUMN motivo_anulacion TEXT NULL');
+        }
+        if (!isset($cols['usuario_anulacion_id'])) {
+            $this->db->query('ALTER TABLE pedidos ADD COLUMN usuario_anulacion_id INT NULL');
+        }
+        if (!isset($cols['fecha_anulacion'])) {
+            $this->db->query('ALTER TABLE pedidos ADD COLUMN fecha_anulacion DATETIME NULL');
+        }
+
+        $cfQuery = $this->db->query("SHOW COLUMNS FROM compras_facturas LIKE 'estado_pago'");
+        if ($cfQuery) {
+            $cfCol = $cfQuery->row_array();
+            if ($cfCol && strpos(strtolower((string) ($cfCol['Type'] ?? '')), "'anulado'") === false) {
+                $this->db->query("ALTER TABLE compras_facturas MODIFY COLUMN estado_pago ENUM('Pagado','Pendiente','Anulado') DEFAULT 'Pendiente'");
+            }
+        }
+
+        $this->db->db_debug = $prevDebug;
     }
 
     /**
@@ -50,10 +103,11 @@ class Conciliacion_model extends CI_Model
      */
     public function get_pedidos($filters = [])
     {
-        $this->db->select('p.*, pr.nombre as proveedor_nombre, v.nombre as supervisor_nombre, a.nombre as nombre_almacen, cf.tipo_pago as factura_tipo_pago, cf.nro_comprobante as factura_nro_comprobante');
+        $this->db->select('p.*, pr.nombre as proveedor_nombre, v.nombre as supervisor_nombre, va.nombre as usuario_anulacion_nombre, a.nombre as nombre_almacen, cf.tipo_pago as factura_tipo_pago, cf.nro_comprobante as factura_nro_comprobante');
         $this->db->from('pedidos p');
         $this->db->join('proveedores pr', 'p.proveedor_id = pr.id', 'left');
         $this->db->join('vendedores v', 'p.supervisor_id = v.id', 'left');
+        $this->db->join('vendedores va', 'p.usuario_anulacion_id = va.id', 'left');
         $this->db->join('depositos a', 'p.almacen_id = a.id', 'left');
         $this->db->join('compras_facturas cf', 'p.id = cf.pedido_id', 'left');
 
@@ -83,10 +137,11 @@ class Conciliacion_model extends CI_Model
     public function get_pedido_by_id($pedidoId)
     {
         // 1. Obtener la cabecera con datos de factura si existiese
-        $this->db->select('p.*, pr.nombre as proveedor_nombre, v.nombre as supervisor_nombre, a.nombre as nombre_almacen, cf.nro_comprobante, cf.tipo_pago, cf.metodo_pago, cf.adjunto, cf.fecha_factura, cpp.fecha_vencimiento');
+        $this->db->select('p.*, pr.nombre as proveedor_nombre, v.nombre as supervisor_nombre, va.nombre as usuario_anulacion_nombre, a.nombre as nombre_almacen, cf.nro_comprobante, cf.tipo_pago, cf.metodo_pago, cf.adjunto, cf.fecha_factura, cpp.fecha_vencimiento');
         $this->db->from('pedidos p');
         $this->db->join('proveedores pr', 'p.proveedor_id = pr.id', 'left');
         $this->db->join('vendedores v', 'p.supervisor_id = v.id', 'left');
+        $this->db->join('vendedores va', 'p.usuario_anulacion_id = va.id', 'left');
         $this->db->join('depositos a', 'p.almacen_id = a.id', 'left');
         $this->db->join('compras_facturas cf', 'p.id = cf.pedido_id', 'left');
         $this->db->join('cuentas_por_pagar cpp', 'cf.id = cpp.factura_id', 'left');
@@ -261,7 +316,10 @@ class Conciliacion_model extends CI_Model
         $almacenId = $pedidoObj ? intval($pedidoObj->almacen_id) : 0;
         $supervisorId = $pedidoObj ? intval($pedidoObj->supervisor_id) : 0;
 
-        // 2. Actualizar las cantidades facturadas, nuevos precios y descuentos por ítem
+        $usuarioId = intval($facturaData['usuario_id'] ?? $supervisorId);
+        $observacionesPrecios = trim((string) ($facturaData['observaciones_precios'] ?? ''));
+
+        // 2. Actualizar las cantidades facturadas, nuevos precios, comisiones y descuentos por ítem
         foreach ($facturaItems as $item) {
             $prodId = intval($item['producto_id']);
             $cantFacturada = intval($item['cantidad_facturada']);
@@ -270,6 +328,13 @@ class Conciliacion_model extends CI_Model
             $precioPublicoNuevo = floatval($item['precio_publico_nuevo']);
             $descuentoItem = floatval($item['descuento_item'] ?? 0.00);
             $precioTotalItem = floatval($item['precio_total_item'] ?? ($cantFacturada * $precioCompraFacturado - $descuentoItem));
+
+            // Obtener valores actuales del producto antes de actualizar para auditoría de precios/comisiones
+            $previousProd = $this->db->where('id', $prodId)->get('productos')->row();
+            $comisionAnterior = $previousProd && $previousProd->comision !== null ? floatval($previousProd->comision) : 0.0;
+            $comisionNueva = isset($item['comision_nueva']) && $item['comision_nueva'] !== ''
+                ? max(0.0, floatval($item['comision_nueva']))
+                : $comisionAnterior;
 
             // Actualizar detalle de conciliación
             $this->db->where('pedido_id', $pedidoId);
@@ -283,12 +348,45 @@ class Conciliacion_model extends CI_Model
                 'precio_total_item' => $precioTotalItem
             ]);
 
-            // Regla de Precios (Mitigación Inflacionaria):
+            // Registrar cambios de precios o comisiones en historial_precios (misma regla que edición de producto)
+            if ($previousProd) {
+                $pricesToCheck = [
+                    'compra' => ['old' => floatval($previousProd->preciolocal), 'new' => $precioCompraFacturado],
+                    'venta' => ['old' => floatval($previousProd->precioventa), 'new' => $precioPublicoNuevo],
+                    'mayor' => [
+                        'old' => $previousProd->nuevoprecio !== null ? floatval($previousProd->nuevoprecio) : 0.0,
+                        'new' => $precioMayoristaNuevo
+                    ],
+                    'comision' => ['old' => $comisionAnterior, 'new' => $comisionNueva]
+                ];
+
+                $obsFinal = $observacionesPrecios !== ''
+                    ? $observacionesPrecios
+                    : ('Actualización desde Conciliación Paso C - Factura #' . ($facturaData['nro_comprobante'] ?? $pedidoId));
+
+                foreach ($pricesToCheck as $type => $val) {
+                    if (abs($val['old'] - $val['new']) > 0.00001) {
+                        $this->db->insert('historial_precios', [
+                            'producto_id' => $prodId,
+                            'idprod' => $previousProd->idprod,
+                            'tipo_precio' => $type,
+                            'precio_anterior' => $val['old'],
+                            'precio_nuevo' => $val['new'],
+                            'usuario_id' => $usuarioId,
+                            'observaciones' => $obsFinal,
+                            'fecha_hora' => date('Y-m-d H:i:s')
+                        ]);
+                    }
+                }
+            }
+
+            // Regla de Precios (Mitigación Inflacionaria + Comisión actualizada):
             $this->db->where('id', $prodId);
             $this->db->update('productos', [
                 'preciolocal' => $precioCompraFacturado,
                 'nuevoprecio' => $precioMayoristaNuevo,
-                'precioventa' => $precioPublicoNuevo
+                'precioventa' => $precioPublicoNuevo,
+                'comision' => $comisionNueva
             ]);
 
             // Regla de Inventario (Ingreso Oficial de Stock al Depósito Asignado):
@@ -327,7 +425,7 @@ class Conciliacion_model extends CI_Model
                         'preciomayor' => $precioMayoristaNuevo,
                         'cantidad' => $cantFacturada,
                         'cantidad_inicial' => $cantFacturada,
-                        'comision' => $prodObj->comision ?? 0,
+                        'comision' => $comisionNueva,
                         'deposito' => $almacenId,
                         'proveedor' => $prodObj->proveedor,
                         'imagenes' => $prodObj->imagen ?? null,
@@ -403,6 +501,164 @@ class Conciliacion_model extends CI_Model
         }
 
         return $facturaId;
+    }
+
+    /**
+     * Anula una conciliación/pedido en cualquier paso (Pendiente, Recepcionado o Facturado/Liquidado).
+     * Si el pedido ingresó stock al inventario (Paso C), valida que ningún lote tenga ventas
+     * ni egresos registrados y revierte exactamente el stock ingresado.
+     *
+     * @param int    $pedidoId  ID del pedido
+     * @param string $motivo    Motivo obligatorio de la anulación
+     * @param int    $usuarioId Usuario que realiza la anulación
+     * @return array Resultado estructurado ['ok' => bool, 'status' => int, 'message'|'error' => string]
+     */
+    public function anular_pedido(int $pedidoId, string $motivo, int $usuarioId): array
+    {
+        $pedido = $this->db->where('id', $pedidoId)->get('pedidos')->row_array();
+        if (!$pedido) {
+            return ['ok' => false, 'status' => 404, 'error' => 'La conciliación/pedido no existe.'];
+        }
+
+        if (strcasecmp((string) ($pedido['estado'] ?? ''), 'Anulado') === 0) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Esta conciliación ya se encuentra anulada.'];
+        }
+
+        // Buscar todos los lotes ingresados por esta conciliación en Kardex (Paso C)
+        $lotesIngresados = $this->db
+            ->select('k.id AS kardex_id, k.producto_id, k.almacen_id, k.lote_id, k.cantidad, p.descripcion AS producto_nombre')
+            ->from('kardex k')
+            ->join('productos p', 'k.producto_id = p.id', 'left')
+            ->where('k.referencia_id', $pedidoId)
+            ->where('k.concepto', 'INGRESO_POR_COMPRA_FACTURA')
+            ->where('k.tipo_movimiento', 'INGRESO')
+            ->get()
+            ->result_array();
+
+        // Validar que ningún producto/lote ingresado por esta conciliación haya sido vendido o consumido
+        $productosBloqueados = [];
+        foreach ($lotesIngresados as $lote) {
+            $loteId = intval($lote['lote_id']);
+            $cantIngresada = floatval($lote['cantidad']);
+            $nombreProd = $lote['producto_nombre'] ?: ('Producto #' . $lote['producto_id']);
+
+            if ($loteId <= 0) {
+                continue;
+            }
+
+            // 1. Verificar ventas activas (no anuladas) en detalleventas que usaron este lote
+            $ventasActivas = $this->db
+                ->from('detalleventas dv')
+                ->join('ventas v', 'dv.idventa = v.idventa', 'inner')
+                ->where('dv.inventario_id', $loteId)
+                ->where('(v.estado IS NULL OR UPPER(v.estado) != "ANULADO")', null, false)
+                ->count_all_results();
+
+            if ($ventasActivas > 0) {
+                $productosBloqueados[$nombreProd] = true;
+                continue;
+            }
+
+            // 2. Verificar egresos en kardex (ventas, transferencias de salida, ajustes) sobre este lote
+            $egresosKardex = $this->db
+                ->from('kardex')
+                ->where('lote_id', $loteId)
+                ->where('tipo_movimiento', 'EGRESO')
+                ->count_all_results();
+
+            if ($egresosKardex > 0) {
+                $productosBloqueados[$nombreProd] = true;
+                continue;
+            }
+
+            // 3. Verificar que el saldo actual del lote en inventarios siga intacto
+            $invRow = $this->db->select('cantidad')->where('id', $loteId)->get('inventarios')->row();
+            if ($invRow && floatval($invRow->cantidad) + 0.0001 < $cantIngresada) {
+                $productosBloqueados[$nombreProd] = true;
+            }
+        }
+
+        if (!empty($productosBloqueados)) {
+            $lista = implode(', ', array_keys($productosBloqueados));
+            return [
+                'ok' => false,
+                'status' => 409,
+                'error' => 'No se puede anular esta conciliación porque ya se vendieron o salieron unidades del stock ingresado para: ' . $lista . '.'
+            ];
+        }
+
+        $this->db->trans_begin();
+
+        // 1. Revertir stock ingresado al inventario si el pedido ya pasó por Paso C
+        $lotesRevertidos = 0;
+        foreach ($lotesIngresados as $lote) {
+            $loteId = intval($lote['lote_id']);
+            $prodId = intval($lote['producto_id']);
+            $almacenId = intval($lote['almacen_id']);
+            $cantRevertir = floatval($lote['cantidad']);
+
+            if ($cantRevertir <= 0) {
+                continue;
+            }
+
+            // Descontar de inventario_stock sin permitir negativos
+            $this->db->where('producto_id', $prodId);
+            $this->db->where('almacen_id', $almacenId);
+            $this->db->set('stock', 'GREATEST(0, stock - ' . $cantRevertir . ')', false);
+            $this->db->update('inventario_stock');
+
+            // Dejar el lote en inventarios en 0 para que no quede disponible a la venta
+            if ($loteId > 0) {
+                $this->db->where('id', $loteId)->update('inventarios', ['cantidad' => 0]);
+            }
+
+            // Registrar movimiento de reversión en Kardex para trazabilidad completa
+            $this->db->insert('kardex', [
+                'producto_id' => $prodId,
+                'almacen_id' => $almacenId,
+                'lote_id' => $loteId,
+                'cantidad' => $cantRevertir,
+                'concepto' => 'ANULACION_COMPRA_FACTURA',
+                'tipo_movimiento' => 'EGRESO',
+                'referencia_id' => $pedidoId
+            ]);
+            $lotesRevertidos++;
+        }
+
+        // 2. Anular factura y cuenta por pagar asociadas si existieran
+        $factura = $this->db->where('pedido_id', $pedidoId)->get('compras_facturas')->row_array();
+        if ($factura) {
+            $this->db->where('id', intval($factura['id']))->update('compras_facturas', [
+                'estado_pago' => 'Anulado'
+            ]);
+
+            $this->db->where('factura_id', intval($factura['id']))->update('cuentas_por_pagar', [
+                'saldo_pendiente' => 0,
+                'estado' => 'Cancelado',
+                'fecha_actualizacion' => date('Y-m-d H:i:s')
+            ]);
+        }
+
+        // 3. Marcar la conciliación/pedido como Anulado con motivo y auditoría
+        $this->db->where('id', $pedidoId)->update('pedidos', [
+            'estado' => 'Anulado',
+            'motivo_anulacion' => $motivo,
+            'usuario_anulacion_id' => $usuarioId > 0 ? $usuarioId : null,
+            'fecha_anulacion' => date('Y-m-d H:i:s')
+        ]);
+
+        if ($this->db->trans_status() === false) {
+            $this->db->trans_rollback();
+            return ['ok' => false, 'status' => 500, 'error' => 'Error interno al anular la conciliación en la base de datos.'];
+        }
+
+        $this->db->trans_commit();
+
+        $msg = $lotesRevertidos > 0
+            ? 'Conciliación anulada correctamente y se revirtió el ingreso de stock en ' . $lotesRevertidos . ' lote(s).'
+            : 'Conciliación anulada correctamente.';
+
+        return ['ok' => true, 'status' => 200, 'message' => $msg];
     }
 
     /**
